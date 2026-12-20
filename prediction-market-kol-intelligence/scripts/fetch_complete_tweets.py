@@ -9,7 +9,8 @@ import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import requests
 from dateutil import parser as dtparser
@@ -188,21 +189,30 @@ def safe_get_pageinfo(resp: Dict[str, Any]) -> Tuple[bool, str]:
     return False, ""
 
 
+@dataclass(frozen=True)
+class BlipbirdKey:
+    value: str = field(repr=False)
+
+
 def request_json(
-    api_key: str,
+    api_key: Union[str, BlipbirdKey],
     endpoint: str,
     params: Dict[str, Any],
     limiter: QpsLimiter,
     timeout: int,
     max_retries: int = 5,
 ) -> Dict[str, Any]:
-    url = f"{BASE_URL}{endpoint}"
-    headers = {"X-API-Key": api_key}
+    if isinstance(api_key, BlipbirdKey):
+        url = f"https://api.blipbird.com{endpoint}"
+        headers = {"X-API-Key": api_key.value}
+    else:
+        url = f"{BASE_URL}{endpoint}"
+        headers = {"X-API-Key": api_key}
 
     for attempt in range(1, max_retries + 1):
         limiter.wait()
         try:
-            r = get_session().get(url, headers=headers, params=params, timeout=timeout)
+            r = get_session().get(url, headers=headers, params=params, timeout=timeout, allow_redirects=False)
 
             if r.status_code == 401:
                 body = (r.text or "")[:400]
@@ -227,7 +237,13 @@ def request_json(
                 body = (r.text or "")[:400]
                 raise RuntimeError(f"HTTP {r.status_code}: {body}")
 
-            return r.json()
+            result = r.json()
+            if isinstance(api_key, BlipbirdKey) and (
+                not isinstance(result, dict) or result.get("status") == "error"
+                or not isinstance(result.get("tweets"), list)
+            ):
+                raise RuntimeError("Invalid Blipbird search response")
+            return result
 
         except (
             requests.exceptions.ReadTimeout,
@@ -299,7 +315,7 @@ def finer_slice_mode(slice_mode: str) -> Optional[str]:
 
 
 def search_fetch_page(
-    api_key: str,
+    api_key: Union[str, BlipbirdKey],
     query: str,
     cursor: str,
     limiter: QpsLimiter,
@@ -314,7 +330,7 @@ def search_fetch_page(
 
 
 def fetch_slice_recursive(
-    api_key: str,
+    api_key: Union[str, BlipbirdKey],
     username: str,
     limiter: QpsLimiter,
     timeout: int,
@@ -467,7 +483,7 @@ def fetch_slice_recursive(
 
 
 def fetch_user_complete(
-    api_key: str,
+    api_key: Union[str, BlipbirdKey],
     username: str,
     limiter: QpsLimiter,
     timeout: int,
@@ -507,12 +523,18 @@ def fetch_user_complete(
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--api_key", default=os.getenv("TWITTERAPI_IO_KEY"))
+    source = ap.add_mutually_exclusive_group()
+    source.add_argument("--api_key", help="TwitterAPI.io key (default: TWITTERAPI_IO_KEY)")
+    source.add_argument(
+        "--blipbird", action="store_true",
+        help="Use BLIPBIRD_API_KEY for paid search. Set --start and --until explicitly. "
+             "Local filters and limits apply after each page is billed.",
+    )
     ap.add_argument("--usernames", required=True, help="Path to username list file (one per line).")
     ap.add_argument("--out", default="reports/kol_intelligence/complete_fetch.jsonl")
     ap.add_argument("--failed_out", default="reports/kol_intelligence/complete_fetch_failed.txt")
-    ap.add_argument("--start", default="2021-01-01", help="Inclusive start date YYYY-MM-DD")
-    ap.add_argument("--until", default="2026-02-01", help="Inclusive end date YYYY-MM-DD")
+    ap.add_argument("--start", help="Inclusive start date YYYY-MM-DD")
+    ap.add_argument("--until", help="Inclusive end date YYYY-MM-DD")
     ap.add_argument(
         "--slice",
         choices=["day", "week", "month"],
@@ -543,9 +565,19 @@ def main() -> None:
     ap.add_argument("--debug", action="store_true")
     args = ap.parse_args()
 
-    args.api_key = (args.api_key or "").strip()
-    if not args.api_key:
-        raise SystemExit("Missing API key. Provide --api_key or set TWITTERAPI_IO_KEY.")
+    if args.blipbird:
+        key = os.getenv("BLIPBIRD_API_KEY", "").strip()
+        if not key or not args.start or not args.until:
+            ap.error("--blipbird requires BLIPBIRD_API_KEY, --start and --until")
+        args.api_key = BlipbirdKey(key)
+    else:
+        if args.api_key is None:
+            args.api_key = os.getenv("TWITTERAPI_IO_KEY")
+        args.api_key = (args.api_key or "").strip()
+        if not args.api_key:
+            raise SystemExit("Missing API key. Provide --api_key or set TWITTERAPI_IO_KEY.")
+        args.start = args.start or "2021-01-01"
+        args.until = args.until or "2026-02-01"
 
     usernames = read_usernames(args.usernames)
     if not usernames:
@@ -558,6 +590,8 @@ def main() -> None:
         + dt.timedelta(days=1)
     )
 
+    if args.blipbird and end_utc <= start_utc:
+        ap.error("--until cannot precede --start")
     limiter = QpsLimiter(args.qps)
     fetched_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
     failed: List[str] = []
@@ -629,7 +663,8 @@ def main() -> None:
         print(f"[WARN] Failed users: {len(dedup)} written to {args.failed_out}")
 
     print(f"Done. Wrote {total_written} tweets to {args.out}")
-    print("Note: completeness still depends on TwitterAPI.io archive search behavior.")
+    provider = "Blipbird" if args.blipbird else "TwitterAPI.io"
+    print(f"Note: completeness still depends on {provider} archive search behavior.")
 
 
 if __name__ == "__main__":
